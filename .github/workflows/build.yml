@@ -2,7 +2,7 @@ name: Build Bilgi Kutusu APK
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 permissions:
@@ -34,10 +34,14 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Gradle 8.7 kur
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
       - name: APK derle
         run: |
-          chmod +x gradlew
-          ./gradlew assembleDebug
+          gradle assembleDebug --no-daemon
           cp app/build/outputs/apk/debug/app-debug.apk BilgiKutusu.apk
 
       - name: Release yayınla
