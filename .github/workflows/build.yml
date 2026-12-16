@@ -1,4 +1,4 @@
-name: Build Android APK & AAB
+name: Build Bilgi Kutusu APK
 
 on:
   push:
@@ -11,41 +11,41 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Repoyu indir
+        uses: actions/checkout@v4
 
-      - name: Unzip project
-        run: unzip -o bilgi_kutusu_android_github.zip
+      - name: ZIP paketini aç
+        run: |
+          if [ -f "bilgi_kutusu_android_github.zip" ]; then
+            unzip -o bilgi_kutusu_android_github.zip
+          fi
 
-      - name: Set up JDK 17
+      - name: Sürüm numarasını oku
+        id: ver
+        run: |
+          VERSION=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts | head -n 1)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Java 17 kur
         uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+      - name: APK derle
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk BilgiKutusu.apk
 
-      - name: Build APK & AAB
-        run: gradle assembleDebug bundleRelease --no-daemon
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: BilgiKutusu-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
-
-      - name: Upload AAB
-        uses: actions/upload-artifact@v4
-        with:
-          name: BilgiKutusu-AAB
-          path: app/build/outputs/bundle/release/app-release.aab
-
-      - name: Publish Direct APK Release
+      - name: Release yayınla
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v-${{ github.run_number }}
-          name: Bilgi Kutusu (#${{ github.run_number }})
-          files: app/build/outputs/apk/debug/app-debug.apk
+          tag_name: v${{ steps.ver.outputs.version }}
+          name: Bilgi Kutusu v${{ steps.ver.outputs.version }}
+          files: BilgiKutusu.apk
+          make_latest: true
+          draft: false
+          prerelease: false
