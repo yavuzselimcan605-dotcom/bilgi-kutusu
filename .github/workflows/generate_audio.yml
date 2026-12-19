@@ -1,0 +1,102 @@
+name: Generate Turkish Audio Pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      voice:
+        description: "Ses seçimi (emel = Kadın, ahmet = Erkek)"
+        required: true
+        default: "emel"
+        type: choice
+        options:
+          - emel
+          - ahmet
+
+permissions:
+  contents: write
+
+jobs:
+  audio:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install edge-tts and ffmpeg
+        run: |
+          pip install --upgrade edge-tts
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg
+          fi
+
+      - name: Generate MP3 audio files
+        run: |
+          cat << 'PYEOF' > /tmp/gen_audio.py
+          import asyncio, json, os, re, subprocess, sys
+          VOICE_MAP = {"emel": "tr-TR-EmelNeural", "ahmet": "tr-TR-AhmetNeural"}
+
+          def extract_facts(html_path):
+              proc = subprocess.run(
+                  ["node", "-e", "const fs=require('fs');const h=fs.readFileSync(process.argv[1],'utf8');const m=h.match(/const FACTS\\s*=\\s*(\\[[\\s\\S]*?\\]);/);const arr=eval(m[1]);console.log(JSON.stringify(arr.map(x=>({id:x.id,text:x.text||''}))));", html_path],
+                  capture_output=True, text=True, check=True
+              )
+              return json.loads(proc.stdout)
+
+          async def synth_one(edge_tts, sem, fact, voice_name, out_dir):
+              fid = fact["id"]
+              text = (fact.get("text") or "").strip()
+              if not text: return
+              final_mp3 = os.path.join(out_dir, f"f_{fid}.mp3")
+              raw_mp3 = final_mp3 + ".raw.mp3"
+              async with sem:
+                  for attempt in range(3):
+                      try:
+                          await edge_tts.Communicate(text, voice_name, rate="-2%").save(raw_mp3)
+                          subprocess.run(["ffmpeg", "-y", "-i", raw_mp3, "-ac", "1", "-ar", "24000", "-b:a", "24k", "-loglevel", "error", final_mp3], check=True)
+                          if os.path.exists(raw_mp3): os.remove(raw_mp3)
+                          return
+                      except Exception as e:
+                          if os.path.exists(raw_mp3): os.remove(raw_mp3)
+                          if attempt == 2: print(f"[WARN] Failed {fid}: {e}", flush=True)
+                          await asyncio.sleep(1.5 * (attempt + 1))
+
+          async def main():
+              import edge_tts
+              vk = (sys.argv[1] if len(sys.argv) > 1 else "emel").lower().strip()
+              vn = VOICE_MAP[vk]
+              out_dir = os.path.join("audio_out", vk)
+              os.makedirs(out_dir, exist_ok=True)
+              facts = extract_facts("app/src/main/assets/index.html")
+              print(f"Generating {len(facts)} MP3s with {vn}", flush=True)
+              sem = asyncio.Semaphore(6)
+              await asyncio.gather(*(synth_one(edge_tts, sem, f, vn, out_dir) for f in facts))
+              print("DONE:", len([x for x in os.listdir(out_dir) if x.endswith('.mp3')]), flush=True)
+
+          asyncio.run(main())
+          PYEOF
+          python3 /tmp/gen_audio.py "${{ github.event.inputs.voice }}"
+
+      - name: Publish MP3s to audio-pack branch
+        run: |
+          VOICE="${{ github.event.inputs.voice }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin audio-pack || true
+          mkdir -p /tmp/audio_pack_stage
+          cp -r "audio_out/${VOICE}" "/tmp/audio_pack_stage/${VOICE}"
+          if git show-ref --verify --quiet refs/remotes/origin/audio-pack; then
+            git checkout -B audio-pack origin/audio-pack
+          else
+            git checkout --orphan audio-pack
+            git rm -rf . || true
+          fi
+          rm -rf "${VOICE}"
+          cp -r "/tmp/audio_pack_stage/${VOICE}" "./${VOICE}"
+          git add "${VOICE}"
+          git commit -m "Update ${VOICE} Turkish neural audio pack" || echo "No changes"
+          git push -u origin audio-pack --force
