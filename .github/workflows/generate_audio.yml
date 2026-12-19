@@ -41,22 +41,44 @@ jobs:
       - name: Generate MP3 audio files
         run: |
           cat << 'PYEOF' > /tmp/gen_audio.py
-          import asyncio, json, os, sys
+          import asyncio, json, os, sys, zipfile
 
           VOICE_MAP = {"emel": "tr-TR-EmelNeural", "ahmet": "tr-TR-AhmetNeural"}
 
-          def find_html():
-              for p in ["app/src/main/assets/index.html", "index_offline.html", "index.html"]:
-                  if os.path.exists(p):
-                      return p
-              raise RuntimeError("index.html bulunamadi!")
+          def load_html_with_facts():
+              # 1) Try plain HTML files in repo
+              for root, _, files in os.walk("."):
+                  if ".git" in root:
+                      continue
+                  for fn in files:
+                      if fn.endswith(".html"):
+                          p = os.path.join(root, fn)
+                          try:
+                              txt = open(p, "r", encoding="utf-8", errors="ignore").read()
+                              if "const FACTS" in txt:
+                                  return p, txt
+                          except Exception:
+                              pass
+              # 2) Try inside any .zip file in repo (e.g. bilgi_kutusu_android_github.zip)
+              for root, _, files in os.walk("."):
+                  if ".git" in root:
+                      continue
+                  for fn in files:
+                      if fn.endswith(".zip"):
+                          zp = os.path.join(root, fn)
+                          try:
+                              with zipfile.ZipFile(zp) as zf:
+                                  for name in zf.namelist():
+                                      if name.endswith(".html"):
+                                          txt = zf.read(name).decode("utf-8", errors="ignore")
+                                          if "const FACTS" in txt:
+                                              return f"{zp}:{name}", txt
+                          except Exception:
+                              pass
+              raise RuntimeError("index.html (veya icindeki const FACTS) bulunamadi!")
 
-          def extract_facts(html_path):
-              with open(html_path, "r", encoding="utf-8") as f:
-                  html = f.read()
+          def extract_facts(html):
               idx = html.find("const FACTS")
-              if idx == -1:
-                  raise RuntimeError("const FACTS bulunamadi!")
               eq = html.find("[", idx)
               depth, in_str, esc, end = 0, None, False, -1
               for i in range(eq, len(html)):
@@ -105,9 +127,9 @@ jobs:
               vn = VOICE_MAP[vk]
               out_dir = os.path.join("audio_out", vk)
               os.makedirs(out_dir, exist_ok=True)
-              html_path = find_html()
-              facts = extract_facts(html_path)
-              print(f"Found {len(facts)} facts in {html_path}. Generating with {vn}...", flush=True)
+              src, html = load_html_with_facts()
+              facts = extract_facts(html)
+              print(f"Found {len(facts)} facts in {src}. Generating with {vn}...", flush=True)
               sem = asyncio.Semaphore(6)
               await asyncio.gather(*(synth_one(edge_tts, sem, f, vn, out_dir) for f in facts))
               done = len([x for x in os.listdir(out_dir) if x.endswith(".mp3")])
