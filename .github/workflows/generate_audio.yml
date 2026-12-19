@@ -15,6 +15,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: audio-pack-build
+  cancel-in-progress: false
+
 jobs:
   audio:
     runs-on: ubuntu-latest
@@ -37,32 +41,62 @@ jobs:
       - name: Generate MP3 audio files
         run: |
           cat << 'PYEOF' > /tmp/gen_audio.py
-          import asyncio, json, os, re, subprocess, sys
+          import asyncio, json, os, sys
+
           VOICE_MAP = {"emel": "tr-TR-EmelNeural", "ahmet": "tr-TR-AhmetNeural"}
 
+          def find_html():
+              for p in ["app/src/main/assets/index.html", "index_offline.html", "index.html"]:
+                  if os.path.exists(p):
+                      return p
+              raise RuntimeError("index.html bulunamadi!")
+
           def extract_facts(html_path):
-              proc = subprocess.run(
-                  ["node", "-e", "const fs=require('fs');const h=fs.readFileSync(process.argv[1],'utf8');const m=h.match(/const FACTS\\s*=\\s*(\\[[\\s\\S]*?\\]);/);const arr=eval(m[1]);console.log(JSON.stringify(arr.map(x=>({id:x.id,text:x.text||''}))));", html_path],
-                  capture_output=True, text=True, check=True
-              )
-              return json.loads(proc.stdout)
+              with open(html_path, "r", encoding="utf-8") as f:
+                  html = f.read()
+              idx = html.find("const FACTS")
+              if idx == -1:
+                  raise RuntimeError("const FACTS bulunamadi!")
+              eq = html.find("[", idx)
+              depth, in_str, esc, end = 0, None, False, -1
+              for i in range(eq, len(html)):
+                  ch = html[i]
+                  if in_str:
+                      if esc: esc = False
+                      elif ch == "\\": esc = True
+                      elif ch == in_str: in_str = None
+                  else:
+                      if ch in ('"', "'"): in_str = ch
+                      elif ch == "[": depth += 1
+                      elif ch == "]":
+                          depth -= 1
+                          if depth == 0:
+                              end = i + 1
+                              break
+              return json.loads(html[eq:end])
 
           async def synth_one(edge_tts, sem, fact, voice_name, out_dir):
+              import subprocess
               fid = fact["id"]
               text = (fact.get("text") or "").strip()
-              if not text: return
+              if not text:
+                  return
               final_mp3 = os.path.join(out_dir, f"f_{fid}.mp3")
               raw_mp3 = final_mp3 + ".raw.mp3"
               async with sem:
                   for attempt in range(3):
                       try:
                           await edge_tts.Communicate(text, voice_name, rate="-2%").save(raw_mp3)
-                          subprocess.run(["ffmpeg", "-y", "-i", raw_mp3, "-ac", "1", "-ar", "24000", "-b:a", "24k", "-loglevel", "error", final_mp3], check=True)
+                          subprocess.run(
+                              ["ffmpeg", "-y", "-i", raw_mp3, "-ac", "1", "-ar", "24000", "-b:a", "24k", "-loglevel", "error", final_mp3],
+                              check=True
+                          )
                           if os.path.exists(raw_mp3): os.remove(raw_mp3)
                           return
                       except Exception as e:
                           if os.path.exists(raw_mp3): os.remove(raw_mp3)
-                          if attempt == 2: print(f"[WARN] Failed {fid}: {e}", flush=True)
+                          if attempt == 2:
+                              print(f"[WARN] Failed {fid}: {e}", flush=True)
                           await asyncio.sleep(1.5 * (attempt + 1))
 
           async def main():
@@ -71,11 +105,13 @@ jobs:
               vn = VOICE_MAP[vk]
               out_dir = os.path.join("audio_out", vk)
               os.makedirs(out_dir, exist_ok=True)
-              facts = extract_facts("app/src/main/assets/index.html")
-              print(f"Generating {len(facts)} MP3s with {vn}", flush=True)
+              html_path = find_html()
+              facts = extract_facts(html_path)
+              print(f"Found {len(facts)} facts in {html_path}. Generating with {vn}...", flush=True)
               sem = asyncio.Semaphore(6)
               await asyncio.gather(*(synth_one(edge_tts, sem, f, vn, out_dir) for f in facts))
-              print("DONE:", len([x for x in os.listdir(out_dir) if x.endswith('.mp3')]), flush=True)
+              done = len([x for x in os.listdir(out_dir) if x.endswith(".mp3")])
+              print(f"DONE: {done}/{len(facts)} MP3 files generated.", flush=True)
 
           asyncio.run(main())
           PYEOF
